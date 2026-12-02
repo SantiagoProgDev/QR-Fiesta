@@ -1,0 +1,204 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Comparte tus fotos</title>
+<style>
+  :root {
+    --fondo: #e8eef3; --tinta: #12202c; --principal: #1c5fc2;
+    --principal-texto: #ffffff; --exito: #14724a; --error: #b3261e;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --fondo: #0f1a24; --tinta: #e6edf3; --principal: #5a9bf0;
+      --principal-texto: #0a1520; --exito: #5fd3a0; --error: #ff8a80;
+    }
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    background: var(--fondo); color: var(--tinta);
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    display: flex; flex-direction: column; justify-content: center;
+    padding: 24px; max-width: 480px; margin: 0 auto;
+  }
+  h1 { font-size: 1.75rem; margin: 0 0 8px; line-height: 1.2; }
+  p.guia { margin: 0 0 28px; font-size: 1.05rem; opacity: .8; }
+  .boton {
+    display: block; width: 100%; padding: 22px 16px; margin-bottom: 14px;
+    font: inherit; font-size: 1.2rem; font-weight: 600; border-radius: 14px;
+    cursor: pointer; border: 2px solid var(--principal);
+  }
+  .boton:focus-visible { outline: 3px solid var(--tinta); outline-offset: 3px; }
+  .boton:disabled { opacity: .5; cursor: wait; }
+  #btn-tomar { background: var(--principal); color: var(--principal-texto); }
+  #btn-subir { background: transparent; color: var(--principal); }
+  input[type="file"] { display: none; }
+  #estado { min-height: 1.5em; margin: 8px 0 14px; font-weight: 600; }
+  #estado.ok { color: var(--exito); }
+  #estado.error { color: var(--error); }
+  #vista { display: none; width: 100%; max-height: 36vh; object-fit: contain; border-radius: 10px; }
+</style>
+</head>
+<body>
+  <h1>Comparte tus fotos</h1>
+  <p class="guia">Toma una foto ahora o elige varias de tu galería.</p>
+
+  <button id="btn-tomar" class="boton" type="button">Tomar foto</button>
+  <button id="btn-subir" class="boton" type="button">Subir fotos</button>
+
+  <input id="in-camara" type="file" accept="image/*" capture="environment">
+  <input id="in-galeria" type="file" accept="image/*" multiple>
+
+  <div id="estado" role="status" aria-live="polite"></div>
+  <img id="vista" alt="Última foto enviada">
+
+<script src="config.js"></script>
+<script>
+  const cfg = window.CONFIG;
+  const botones = [document.getElementById('btn-tomar'), document.getElementById('btn-subir')];
+  const inCamara = document.getElementById('in-camara');
+  const inGaleria = document.getElementById('in-galeria');
+  const estado = document.getElementById('estado');
+  const vista = document.getElementById('vista');
+
+  document.getElementById('btn-tomar').addEventListener('click', () => inCamara.click());
+  document.getElementById('btn-subir').addEventListener('click', () => inGaleria.click());
+  inCamara.addEventListener('change', () => enviar(inCamara));
+  inGaleria.addEventListener('change', () => enviar(inGaleria));
+
+  // La clave viaja en el enlace del QR: https://usuario.github.io/fotos/#clave
+  // Lo que va después de # no se envía a GitHub, solo lo lee esta página.
+  function clave() {
+    try { return decodeURIComponent(location.hash.slice(1)); } catch (e) { return ''; }
+  }
+
+  function mostrar(texto, clase) {
+    estado.textContent = texto;
+    estado.className = clase || '';
+  }
+
+  // Reduce la foto antes de enviarla: sube más rápido y gasta menos datos.
+  async function comprimir(archivo) {
+    if (archivo.type === 'image/gif') return archivo;
+    try {
+      const bmp = await createImageBitmap(archivo, { imageOrientation: 'from-image' });
+      const escala = Math.min(1, cfg.MAX_LADO_PX / Math.max(bmp.width, bmp.height));
+      const w = Math.round(bmp.width * escala);
+      const h = Math.round(bmp.height * escala);
+      const lienzo = document.createElement('canvas');
+      lienzo.width = w; lienzo.height = h;
+      const ctx = lienzo.getContext('2d');
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, w, h);
+      ctx.drawImage(bmp, 0, 0, w, h);
+      if (bmp.close) bmp.close();
+      const blob = await new Promise(r => lienzo.toBlob(r, 'image/jpeg', cfg.CALIDAD_JPEG));
+      if (blob && blob.size < archivo.size) {
+        return new File([blob], 'foto.jpg', { type: 'image/jpeg' });
+      }
+    } catch (e) {
+      // Si el navegador no puede leer el formato, se envía la foto original.
+    }
+    return archivo;
+  }
+
+  // Direcciones disponibles del backend; se ignoran las que aún tienen el texto de ejemplo.
+  const bases = (cfg.API_URLS || []).filter(u => u && !/TU-/i.test(u));
+  let activa = 0;   // la última dirección que funcionó
+
+  // Un intento contra una dirección concreta.
+  // Si falla por red, CORS, tiempo agotado o porque responde el túnel (no nuestro programa),
+  // el error lleva e.tunel = true y se prueba la siguiente dirección.
+  async function intentar(base, archivo) {
+    const datos = new FormData();
+    datos.append('foto', archivo);
+    const control = new AbortController();
+    const reloj = setTimeout(() => control.abort(), 45000);
+    try {
+      const respuesta = await fetch(base + '/api/fotos', {
+        method: 'POST',
+        body: datos,
+        signal: control.signal,
+        headers: {
+          'X-Codigo-Acceso': clave(),
+          'ngrok-skip-browser-warning': '1'   // evita la página de aviso de ngrok
+        }
+      });
+      const json = await respuesta.json().catch(() => null);
+      // Solo nuestro programa responde con {archivo} o {error}; ngrok usa error_code.
+      const esNuestro = json && (typeof json.archivo === 'string' ||
+        (typeof json.error === 'string' && json.error_code === undefined));
+      if (!esNuestro) {
+        const e = new Error('La respuesta no viene del servidor de fotos.');
+        e.tunel = true;
+        throw e;
+      }
+      if (!respuesta.ok) {
+        const e = new Error(json.error);
+        e.estado = respuesta.status;   // error de nuestro programa: no se cambia de túnel
+        throw e;
+      }
+    } catch (e) {
+      if (!e.estado) e.tunel = true;
+      throw e;
+    } finally {
+      clearTimeout(reloj);
+    }
+  }
+
+  async function enviarUna(archivo) {
+    let ultimo;
+    for (let n = 0; n < bases.length; n++) {
+      const i = (activa + n) % bases.length;
+      try {
+        await intentar(bases[i], archivo);
+        activa = i;
+        return;
+      } catch (e) {
+        if (!e.tunel) throw e;
+        ultimo = e;
+      }
+    }
+    throw ultimo || new Error('No hay ninguna dirección de servidor configurada.');
+  }
+
+  async function enviar(input) {
+    const archivos = Array.from(input.files);
+    if (!archivos.length) return;
+
+    botones.forEach(b => b.disabled = true);
+    vista.style.display = 'none';
+    let enviadas = 0, fallidas = 0, ultimoError = '';
+
+    for (let i = 0; i < archivos.length; i++) {
+      mostrar(archivos.length > 1
+        ? 'Enviando foto ' + (i + 1) + ' de ' + archivos.length + '…'
+        : 'Enviando foto…');
+      try {
+        const lista = await comprimir(archivos[i]);
+        await enviarUna(lista);
+        enviadas++;
+        vista.src = URL.createObjectURL(lista);
+        vista.style.display = 'block';
+      } catch (e) {
+        fallidas++;
+        ultimoError = e.name === 'AbortError'
+          ? 'La conexión tardó demasiado.'
+          : (e.estado ? e.message : 'No se pudo conectar con el servidor.');
+        if (e.estado === 401) break;   // clave incorrecta: no tiene sentido seguir
+      }
+    }
+
+    if (fallidas === 0) {
+      mostrar(enviadas === 1 ? 'Foto guardada.' : enviadas + ' fotos guardadas.', 'ok');
+    } else {
+      mostrar((enviadas ? enviadas + ' enviadas. ' : '') + ultimoError, 'error');
+    }
+    botones.forEach(b => b.disabled = false);
+    input.value = '';
+  }
+</script>
+</body>
+</html>
