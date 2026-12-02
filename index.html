@@ -123,7 +123,8 @@
         signal: control.signal,
         headers: {
           'X-Codigo-Acceso': clave(),
-          'ngrok-skip-browser-warning': '1'   // evita la página de aviso de ngrok
+          'ngrok-skip-browser-warning': '1',  // evita la página de aviso de ngrok
+          'skip_zrok_interstitial': '1'       // evita la página de aviso de zrok
         }
       });
       const json = await respuesta.json().catch(() => null);
